@@ -57,6 +57,11 @@ if [ -n "$vcs_pkgs" ]; then
                 sed -i 's|chmod 750 \${pkgdir}/etc/sudoers.d|[ -d \${pkgdir}/etc/sudoers.d ] \&\& chmod 750 \${pkgdir}/etc/sudoers.d|' PKGBUILD
                 sed -i 's|chmod 440 \${pkgdir}/etc/sudoers.d/zfs|[ -f \${pkgdir}/etc/sudoers.d/zfs ] \&\& chmod 440 \${pkgdir}/etc/sudoers.d/zfs|' PKGBUILD
             fi
+            # Patch llama.cpp-vulkan-git: PKGBUILD misses shaderc (glslc) makedep; build portable CPU code, not -march=native of the k8s node
+            if [ '$pkg' = 'llama.cpp-vulkan-git' ]; then
+                sed -i 's/^makedepends=(/makedepends=(shaderc /' PKGBUILD
+                export _llamacpp_build_universal=true
+            fi
             aur build --no-confirm --database=aur --syncdeps --force --margs --noconfirm
         "
     done
