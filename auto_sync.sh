@@ -5,6 +5,7 @@ echo "Starting AUR sync at $(date)"
 sudo pacman --noconfirm -Sy
 
 MAX_ATTEMPTS=5
+failed=()
 
 sync_with_retry() {
     local name="$1"
@@ -49,6 +50,11 @@ echo "Updating VCS packages..."
 vcs_pkgs=$(pacman -Sl aur 2>/dev/null | awk '{print $2}' | grep -E -- '-(git|svn|hg|bzr)$' || true)
 if [ -n "$vcs_pkgs" ]; then
     for pkg in $vcs_pkgs; do
+        # zfs-dkms-git and zfs-utils-git need the same version
+        if [[ $pkg == zfs-* && " ${failed[*]}" == *" zfs-"* ]]; then
+            echo "Skipping $pkg: another ZFS package failed"
+            continue
+        fi
         echo "Processing VCS package: $pkg"
         sync_with_retry "VCS sync $pkg" /tmp/aur-sync-vcs.log sh -c "
             cd /tmp && aur fetch '$pkg' && cd '$pkg'
@@ -63,13 +69,20 @@ if [ -n "$vcs_pkgs" ]; then
                 export _llamacpp_build_universal=true
             fi
             aur build --no-confirm --database=aur --syncdeps --force --margs --noconfirm
-        "
+        " || failed+=("$pkg")
     done
 else
     echo "No VCS packages found"
 fi
 
 echo "Updating all packages in repository..."
-sync_with_retry "Sync" /tmp/aur-sync.log aur sync --no-view --no-confirm --database=aur -u
+# ninja mode with --keep-going 0: a package that fails doesn't stop the others
+export AUR_SYNC_USE_NINJA=1
+sync_with_retry "Sync" /tmp/aur-sync.log aur sync --no-view --no-confirm --keep-going 0 --database=aur -u || failed+=("sync")
 
 echo "Sync completed at $(date)"
+
+if [ ${#failed[@]} -gt 0 ]; then
+    echo "Failed: ${failed[*]}"
+    exit 1
+fi
