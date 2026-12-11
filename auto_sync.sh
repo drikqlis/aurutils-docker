@@ -2,6 +2,9 @@
 
 echo "Starting AUR sync at $(date)"
 
+# Lowest CPU priority: full speed when the node is idle, other pods first when it is busy
+renice -n 19 -p $$ >/dev/null
+
 sudo pacman --noconfirm -Sy
 
 MAX_ATTEMPTS=5
@@ -46,6 +49,28 @@ sync_with_retry() {
     done
 }
 
+build_vcs() {
+    local pkg=$1 old=$2 new
+    cd /tmp && aur fetch "$pkg" && cd "$pkg" || return 1
+    # Patch zfs-utils-git: upstream no longer installs sudoers.d with --with-config=user
+    if [ "$pkg" = 'zfs-utils-git' ]; then
+        sed -i 's|chmod 750 ${pkgdir}/etc/sudoers.d|[ -d ${pkgdir}/etc/sudoers.d ] \&\& chmod 750 ${pkgdir}/etc/sudoers.d|' PKGBUILD
+        sed -i 's|chmod 440 ${pkgdir}/etc/sudoers.d/zfs|[ -f ${pkgdir}/etc/sudoers.d/zfs ] \&\& chmod 440 ${pkgdir}/etc/sudoers.d/zfs|' PKGBUILD
+    fi
+    # Patch llama.cpp-vulkan-git: PKGBUILD misses shaderc (glslc) makedep; build portable CPU code, not -march=native of the k8s node
+    if [ "$pkg" = 'llama.cpp-vulkan-git' ]; then
+        sed -i 's/^makedepends=(/makedepends=(shaderc /' PKGBUILD
+        export _llamacpp_build_universal=true
+    fi
+    # Upstream unchanged: keep the built package (aur srcver fetches the sources and runs pkgver())
+    new=$(aur srcver . | awk '{print $2; exit}')
+    if [ -n "$new" ] && [ -n "$old" ] && [ "$(vercmp "$new" "$old")" -le 0 ]; then
+        echo "$pkg $old is up to date"
+        return 0
+    fi
+    aur build --no-confirm --database=aur --syncdeps --force --margs --noconfirm,--cleanbuild
+}
+
 echo "Updating VCS packages..."
 vcs_pkgs=$(pacman -Sl aur 2>/dev/null | awk '{print $2}' | grep -E -- '-(git|svn|hg|bzr)$' || true)
 if [ -n "$vcs_pkgs" ]; then
@@ -56,20 +81,8 @@ if [ -n "$vcs_pkgs" ]; then
             continue
         fi
         echo "Processing VCS package: $pkg"
-        sync_with_retry "VCS sync $pkg" /tmp/aur-sync-vcs.log sh -c "
-            cd /tmp && aur fetch '$pkg' && cd '$pkg'
-            # Patch zfs-utils-git: upstream no longer installs sudoers.d with --with-config=user
-            if [ '$pkg' = 'zfs-utils-git' ]; then
-                sed -i 's|chmod 750 \${pkgdir}/etc/sudoers.d|[ -d \${pkgdir}/etc/sudoers.d ] \&\& chmod 750 \${pkgdir}/etc/sudoers.d|' PKGBUILD
-                sed -i 's|chmod 440 \${pkgdir}/etc/sudoers.d/zfs|[ -f \${pkgdir}/etc/sudoers.d/zfs ] \&\& chmod 440 \${pkgdir}/etc/sudoers.d/zfs|' PKGBUILD
-            fi
-            # Patch llama.cpp-vulkan-git: PKGBUILD misses shaderc (glslc) makedep; build portable CPU code, not -march=native of the k8s node
-            if [ '$pkg' = 'llama.cpp-vulkan-git' ]; then
-                sed -i 's/^makedepends=(/makedepends=(shaderc /' PKGBUILD
-                export _llamacpp_build_universal=true
-            fi
-            aur build --no-confirm --database=aur --syncdeps --force --margs --noconfirm
-        " || failed+=("$pkg")
+        old=$(pacman -Sl aur | awk -v p="$pkg" '$2 == p {print $3}')
+        sync_with_retry "VCS sync $pkg" /tmp/aur-sync-vcs.log build_vcs "$pkg" "$old" || failed+=("$pkg")
     done
 else
     echo "No VCS packages found"
